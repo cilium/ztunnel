@@ -88,7 +88,7 @@ impl ConnSpawner {
         let tcp_stream = super::freebind_connect(None, key.dst, self.socket_factory.as_ref())
             .await
             .map_err(|e: io::Error| match e.kind() {
-                io::ErrorKind::TimedOut => Error::MaybeHBONENetworkPolicyError(e),
+                io::ErrorKind::TimedOut => Error::MaybeHBONENetworkPolicyError(key.dst.port(), e),
                 _ => e.into(),
             })?;
 
