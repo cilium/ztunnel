@@ -24,9 +24,10 @@ use tracing::{Instrument, debug, error, info, trace};
 use crate::drain::DrainWatcher;
 use crate::drain::run_with_drain;
 use crate::proxy::Error;
+use crate::proxy::inbound::Inbound;
 use crate::proxy::metrics::Reporter;
 use crate::proxy::{ProxyInputs, metrics, util};
-use crate::state::workload::NetworkAddress;
+use crate::state::workload::{InboundProtocol, NetworkAddress, Workload};
 use crate::{assertions, copy, handle_connection, rbac, strng};
 use crate::{proxy, socket};
 
@@ -35,6 +36,12 @@ pub(super) struct InboundPassthrough {
     pi: Arc<ProxyInputs>,
     drain: DrainWatcher,
     enable_orig_src: bool,
+}
+
+/// Whether a plaintext-listener connection should be served as HBONE, based on the source
+/// workload's protocol. Calls from the local workload to itself are always plaintext.
+fn serve_as_hbone(enabled: bool, source: Option<&Workload>, local: &Workload) -> bool {
+    enabled && source.is_some_and(|s| s.protocol == InboundProtocol::HBONE && s.uid != local.uid)
 }
 
 impl InboundPassthrough {
@@ -88,12 +95,13 @@ impl InboundPassthrough {
                                 Reporter::destination,
                             );
                             debug!(component="inbound passthrough", "connection started");
+                            let hbone_shutdown = force_shutdown.clone();
                                 // Since this task is spawned, make sure we are guaranteed to terminate
                             tokio::select! {
                                 _ = force_shutdown.changed() => {
                                     debug!(component="inbound passthrough", "connection forcefully terminated");
                                 }
-                                _ = Self::proxy_inbound_plaintext(pi, socket::to_canonical(remote), stream, self.enable_orig_src) => {}
+                                _ = Self::proxy_inbound_plaintext(pi, socket::to_canonical(remote), stream, self.enable_orig_src, drain.clone(), hbone_shutdown) => {}
                             }
                             // Mark we are done with the connection, so drain can complete
                             drop(drain);
@@ -127,6 +135,8 @@ impl InboundPassthrough {
         source_addr: SocketAddr,
         inbound_stream: TcpStream,
         enable_orig_src: bool,
+        drain: DrainWatcher,
+        force_shutdown: watch::Receiver<()>,
     ) {
         let start = Instant::now();
         let dest_addr = socket::orig_dst_addr_or_default(&inbound_stream);
@@ -177,6 +187,28 @@ impl InboundPassthrough {
                 .fetch_workload_by_address(&network_addr_srcip)
                 .await
         };
+        if serve_as_hbone(
+            pi.cfg.accept_hbone_on_plaintext_listener,
+            source_workload.as_deref(),
+            &upstream_workload,
+        ) {
+            debug!(%source_addr, %dest_addr, component="inbound plaintext", "serving HBONE");
+            let acceptor = Inbound::hbone_acceptor(&pi);
+            let serve = Box::pin(Inbound::serve_hbone(
+                pi,
+                acceptor,
+                inbound_stream,
+                source_addr,
+                dest_addr,
+                enable_orig_src,
+                drain,
+                force_shutdown,
+            ));
+            if let Err(e) = serve.await {
+                debug!(%source_addr, %dest_addr, component="inbound plaintext", "HBONE connection ended: {e}");
+            }
+            return;
+        }
         let derived_source = metrics::DerivedWorkload {
             identity: rbac_ctx.conn.src_identity.clone(),
             ..Default::default()
@@ -243,5 +275,33 @@ impl InboundPassthrough {
 
         let res = handle_connection!(conn_guard, send);
         result_tracker.record(res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strng;
+    use crate::test_helpers::test_default_workload;
+
+    fn workload(uid: &str, protocol: InboundProtocol) -> Workload {
+        Workload {
+            uid: strng::new(uid),
+            protocol,
+            ..test_default_workload()
+        }
+    }
+
+    #[test]
+    fn serve_as_hbone_decision() {
+        let local = workload("local", InboundProtocol::HBONE);
+        let hbone_peer = workload("peer", InboundProtocol::HBONE);
+        let tcp_peer = workload("peer", InboundProtocol::TCP);
+
+        assert!(serve_as_hbone(true, Some(&hbone_peer), &local));
+        assert!(!serve_as_hbone(false, Some(&hbone_peer), &local));
+        assert!(!serve_as_hbone(true, Some(&tcp_peer), &local));
+        assert!(!serve_as_hbone(true, None, &local));
+        assert!(!serve_as_hbone(true, Some(&local), &local));
     }
 }
