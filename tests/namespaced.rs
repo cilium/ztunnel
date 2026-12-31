@@ -101,6 +101,35 @@ mod namespaced {
         .await
     }
 
+    /// HBONE sent to the original destination port must be accepted by the plaintext listener.
+    #[tokio::test]
+    async fn cross_node_captured_inpod_preserve_dest_port() {
+        let cfg = config::Config {
+            preserve_hbone_dest_port: true,
+            accept_hbone_on_plaintext_listener: true,
+            ..config::parse_config().unwrap()
+        };
+        let manager = setup_netns_test!(Shared);
+        let resolver = manager.resolver();
+        simple_client_server_test_with_config(
+            manager,
+            Captured(DEFAULT_NODE),
+            Captured(REMOTE_NODE),
+            Some(cfg),
+        )
+        .await;
+
+        // dst.hbone_addr is only set for HBONE; dst.addr is the address actually dialed.
+        let dst_addr = format!("{}:8080", resolver.resolve("server").unwrap());
+        telemetry::testing::assert_contains(HashMap::from([
+            ("scope", "access"),
+            ("direction", "outbound"),
+            ("dst.addr", dst_addr.as_str()),
+            ("dst.hbone_addr", dst_addr.as_str()),
+            ("message", "connection complete"),
+        ]));
+    }
+
     // Intentionally, we do not have a 'local_captured_sharednode'
     // This is not currently supported since https://github.com/istio/ztunnel/commit/12d154cceb1d20eb1f11ae43c2310e66e93c7120
 
@@ -1927,9 +1956,18 @@ mod namespaced {
     }
 
     async fn simple_client_server_test(
+        manager: WorkloadManager,
+        client_node: WorkloadMode,
+        server_node: WorkloadMode,
+    ) {
+        simple_client_server_test_with_config(manager, client_node, server_node, None).await;
+    }
+
+    async fn simple_client_server_test_with_config(
         mut manager: WorkloadManager,
         client_node: WorkloadMode,
         server_node: WorkloadMode,
+        cfg: Option<config::Config>,
     ) {
         // Simple test of client -> server, with the configured mode and nodes
         let client_ztunnel = match client_node {
@@ -1938,7 +1976,7 @@ mod namespaced {
                 manager
                     .deploy_dedicated_ztunnel(
                         node,
-                        None,
+                        cfg.clone(),
                         Some(WorkloadInfo {
                             name: "client".to_string(),
                             namespace: "default".to_string(),
@@ -1959,7 +1997,7 @@ mod namespaced {
                         manager
                             .deploy_dedicated_ztunnel(
                                 node,
-                                None,
+                                cfg.clone(),
                                 Some(WorkloadInfo {
                                     name: "server".to_string(),
                                     namespace: "default".to_string(),
