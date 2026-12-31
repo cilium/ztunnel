@@ -719,7 +719,7 @@ impl ConnectionResult {
                 proxy::Error::Http2Handshake(_) | proxy::Error::H2(_) => {
                     ResponseFlags::Http2HandshakeFailure
                 }
-                proxy::Error::MaybeHBONENetworkPolicyError(_) => ResponseFlags::NetworkPolicyError,
+                proxy::Error::MaybeHBONENetworkPolicyError(..) => ResponseFlags::NetworkPolicyError,
                 proxy::Error::Identity(_) => ResponseFlags::IdentityError,
                 proxy::Error::AuthorizationPolicyRejection(_)
                 | proxy::Error::AuthorizationPolicyLateRejection => {

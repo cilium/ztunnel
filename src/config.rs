@@ -130,6 +130,8 @@ const PROXY_MODE_SHARED: &str = "shared";
 
 const LOCALHOST_APP_TUNNEL: &str = "LOCALHOST_APP_TUNNEL";
 const ENABLE_ENHANCED_BAGGAGE: &str = "ENABLE_RESPONSE_BAGGAGE";
+const PRESERVE_HBONE_DEST_PORT: &str = "PRESERVE_HBONE_DEST_PORT";
+const ACCEPT_HBONE_ON_PLAINTEXT_LISTENER: &str = "ACCEPT_HBONE_ON_PLAINTEXT_LISTENER";
 
 /// When true, authorization policy logs are emitted at INFO level instead of DEBUG.
 pub static AUTHZ_POLICY_INFO_LOGGING: once_cell::sync::Lazy<bool> =
@@ -345,6 +347,8 @@ pub struct Config {
     // path to CRL file; if set, enables CRL checking
     pub crl_path: Option<PathBuf>,
     pub enable_enhanced_baggage: bool,
+    pub preserve_hbone_dest_port: bool,
+    pub accept_hbone_on_plaintext_listener: bool,
     pub spire_enabled: bool,
     pub spire_timeout: Duration,
     pub spire_admin_socket: String,
@@ -965,6 +969,11 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from),
         enable_enhanced_baggage: parse_default(ENABLE_ENHANCED_BAGGAGE, true)?,
+        preserve_hbone_dest_port: parse_default(PRESERVE_HBONE_DEST_PORT, false)?,
+        accept_hbone_on_plaintext_listener: parse_default(
+            ACCEPT_HBONE_ON_PLAINTEXT_LISTENER,
+            false,
+        )?,
         spire_enabled: parse_default(SPIRE_ENABLED, false)?,
         container_runtime_sock_path: parse_default(
             CONTAINER_RUNTIME_SOCK_PATH,

@@ -19,6 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tls_listener::AsyncTls;
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use tracing::{Instrument, debug, error, info, info_span, trace_span, warn};
@@ -109,12 +110,12 @@ impl Inbound {
                     }
                 };
                 let src = to_canonical(src);
-                let start = Instant::now();
                 let drain = drain.clone();
                 let force_shutdown = force_shutdown.clone();
                 let pi = self.pi.clone();
                 let dst = to_canonical(raw_socket.local_addr().expect("local_addr available"));
                 let acceptor = crate::tls::InboundAcceptor::new(acceptor.clone());
+                let enable_orig_src = self.enable_orig_src;
 
                 let socket_labels = metrics::SocketLabels {
                     reporter: Reporter::destination,
@@ -124,64 +125,21 @@ impl Inbound {
                 let serve_client = async move {
                     let _socket_guard =
                         metrics::SocketCloseGuard::new(pi.metrics.clone(), Reporter::destination);
-                    let tls = match acceptor.accept(raw_socket).await {
-                        Ok(tls) => tls,
-                        Err(e) => {
-                            if crate::tls::tls_error_is_cert_revoked(&e) {
-                                pi.metrics.record_crl_rejection(Reporter::destination);
-                            }
-                            metrics::log_early_deny(src, dst, Reporter::destination, e);
-
-                            return Err::<(), _>(proxy::Error::SelfCall);
-                        }
-                    };
-                    debug!(latency=?start.elapsed(), "accepted TLS connection");
-                    let (_, ssl) = tls.get_ref();
-                    let src_identity = {
-                        let x509_cert = tls::certificate_from_connection(ssl);
-                        tls::identity(&x509_cert)
-                    };
-                    let conn = Connection {
-                        src_identity: src_identity.clone(),
+                    Self::serve_hbone(
+                        pi,
+                        acceptor,
+                        raw_socket,
                         src,
-                        dst_network: pi.cfg.network.clone(), // inbound request must be on our network
                         dst,
-                    };
-                    debug!(%conn, "accepted connection");
-                    let cfg = pi.cfg.clone();
-                    // Enforce CRL revocation on this existing connection when a CRL is configured
-                    let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
-                    let request_handler = move |req| {
-                        let id = Self::extract_traceparent(&req);
-                        let peer = conn.src;
-                        let req_handler = Self::serve_connect(
-                            pi.clone(),
-                            conn.clone(),
-                            self.enable_orig_src,
-                            req,
-                        )
-                        .instrument(info_span!("inbound", %id, %peer));
-                        // This is for each user connection, so most important to keep small
-                        assertions::size_between_ref(1500, 2750, &req_handler);
-                        req_handler
-                    };
-
-                    let serve_conn = h2::server::serve_connection(
-                        cfg,
-                        tls,
+                        enable_orig_src,
                         drain,
                         force_shutdown,
-                        revocation,
-                        request_handler,
-                    );
-                    // This is per HBONE connection, so while would be nice to be small, at least it
-                    // is pooled so typically fewer of these.
-                    let serve = Box::pin(assertions::size_between(6000, 7000, serve_conn));
-                    serve.await
+                    )
+                    .await
                 };
                 // This is small since it only handles the TLS layer -- the HTTP2 layer is boxed
-                // and measured above.
-                assertions::size_between_ref(1000, 1650, &serve_client);
+                // and measured in serve_hbone.
+                assertions::size_between_ref(1000, 2000, &serve_client);
                 tokio::task::spawn(serve_client.in_current_span());
             }
         };
@@ -221,6 +179,81 @@ impl Inbound {
                 None
             }
         }
+    }
+
+    /// Serves one HBONE connection: TLS handshake, then the HTTP/2 CONNECT requests on it.
+    /// dst is the address the peer dialed; only its IP is checked against CONNECT targets.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn serve_hbone(
+        pi: Arc<ProxyInputs>,
+        acceptor: crate::tls::InboundAcceptor<InboundCertProvider>,
+        raw_socket: TcpStream,
+        src: SocketAddr,
+        dst: SocketAddr,
+        enable_orig_src: bool,
+        drain: DrainWatcher,
+        force_shutdown: watch::Receiver<()>,
+    ) -> Result<(), Error> {
+        let start = Instant::now();
+        let tls = match acceptor.accept(raw_socket).await {
+            Ok(tls) => tls,
+            Err(e) => {
+                if crate::tls::tls_error_is_cert_revoked(&e) {
+                    pi.metrics.record_crl_rejection(Reporter::destination);
+                }
+                metrics::log_early_deny(src, dst, Reporter::destination, e);
+
+                return Err::<(), _>(proxy::Error::SelfCall);
+            }
+        };
+        debug!(latency=?start.elapsed(), "accepted TLS connection");
+        let (_, ssl) = tls.get_ref();
+        let src_identity = {
+            let x509_cert = tls::certificate_from_connection(ssl);
+            tls::identity(&x509_cert)
+        };
+        let conn = Connection {
+            src_identity: src_identity.clone(),
+            src,
+            dst_network: pi.cfg.network.clone(), // inbound request must be on our network
+            dst,
+        };
+        debug!(%conn, "accepted connection");
+        let cfg = pi.cfg.clone();
+        // Enforce CRL revocation on this existing connection when a CRL is configured
+        let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
+        let request_handler = move |req| {
+            let id = Self::extract_traceparent(&req);
+            let peer = conn.src;
+            let req_handler = Self::serve_connect(pi.clone(), conn.clone(), enable_orig_src, req)
+                .instrument(info_span!("inbound", %id, %peer));
+            // This is for each user connection, so most important to keep small
+            assertions::size_between_ref(1500, 2750, &req_handler);
+            req_handler
+        };
+
+        let serve_conn = h2::server::serve_connection(
+            cfg,
+            tls,
+            drain,
+            force_shutdown,
+            revocation,
+            request_handler,
+        );
+        // This is per HBONE connection, so while would be nice to be small, at least it
+        // is pooled so typically fewer of these.
+        let serve = Box::pin(assertions::size_between(6000, 7000, serve_conn));
+        serve.await
+    }
+
+    /// Builds the TLS acceptor that serve_hbone uses for this proxy's local workload.
+    pub(super) fn hbone_acceptor(
+        pi: &ProxyInputs,
+    ) -> crate::tls::InboundAcceptor<InboundCertProvider> {
+        crate::tls::InboundAcceptor::new(InboundCertProvider {
+            local_workload: pi.local_workload_information.clone(),
+            crl_manager: pi.crl_manager.clone(),
+        })
     }
 
     fn extract_traceparent(req: &H2Request) -> TraceParent {
@@ -755,7 +788,7 @@ impl InboundFlagError {
 }
 
 #[derive(Clone)]
-struct InboundCertProvider {
+pub(super) struct InboundCertProvider {
     local_workload: Arc<LocalWorkloadInformation>,
     crl_manager: Option<Arc<tls::crl::CrlManager>>,
 }
